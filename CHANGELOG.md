@@ -13,6 +13,7 @@
 
 ### 修复
 
+- **头像显示不出来**：下载头像时按 20000 字节截断了数据，微软 Graph 返回的 JPEG 只存下前半截，画出来是花的甚至解码失败。现在改为「超过上限就整张放弃、绝不保留半截」，保存时统一解码再转成真正的 PNG（`avatar.png` 里不再塞 JPEG），读取时校验 JPEG 结尾 `FFD9` / PNG 结尾 `IEND`，坏文件直接删除并退回账号首字母。顺带先请求 96×96 小头像，头像最大只显示到 46px，省流量。
 - **微软账号登录授权页报错**：之前借的是 Azure CLI 的公开 client id，它属于「第一方应用」，个人微软账号在授权页会被拒（`invalid_request` / first party app 不允许用户自行同意）。现在换成 Thunderbird 注册的第三方公共客户端（`9e5f94bc-e8a4-4e73-b8be-63364c29d753`），scope 改成 `openid profile offline_access https://graph.microsoft.com/User.Read`，个人账号可正常同意授权。
 - 企业 / 学校账号若仍需管理员同意，会给出中文提示「微软没通过这次授权：企业 / 学校账号通常需要管理员先同意，换个个人微软账号或改用 GitHub 登录」，不再只显示英文错误码。
 

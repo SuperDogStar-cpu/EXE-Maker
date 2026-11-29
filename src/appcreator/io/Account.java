@@ -12,6 +12,8 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.nio.charset.Charset;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -34,14 +36,86 @@ public final class Account {
     /**
      * 微软设备码授权用的公共客户端。原来借 Azure CLI 的 client id，但它是「第一方应用」，
      * 个人微软账号打开授权页会报 invalid_request（第一方应用不许用户自行同意）。
-     * 现在换成 Thunderbird 注册的第三方公共客户端，个人账号可以正常同意授权。
+     * 现在默认用 Thunderbird 的第三方公共客户端；在 Azure 里注册了自己的应用（比如 XigouSever）后，
+     * 把 client_id 填到 ~/.appcreator/msapp.txt 就能替换掉默认这个，不用重新打包。
      */
-    private static final String MS_CLIENT_ID = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
+    private static final String MS_CLIENT_ID_DEFAULT = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
     private static final String MS_SCOPE = "openid profile offline_access https://graph.microsoft.com/User.Read";
-    private static final String MS_DEVICE_CODE = "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode";
-    private static final String MS_TOKEN = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
     private static final String MS_GRAPH_ME = "https://graph.microsoft.com/v1.0/me";
     private static final String MS_GRAPH_PHOTO = "https://graph.microsoft.com/v1.0/me/photo/$value";
+    private static final String MS_GRAPH_PHOTO_SMALL = "https://graph.microsoft.com/v1.0/me/photos/96x96/$value";
+
+    /** 应用配置：~/.appcreator/msapp.txt 里写 client_id=…（可选 tenant=…），没有就用默认 */
+    private static String msClientId() {
+        return msApp().get("client_id");
+    }
+
+    private static String msTenant() {
+        String t = msApp().get("tenant");
+        return t == null || t.length() == 0 ? "common" : t;
+    }
+
+    private static String msDeviceCodeUrl() {
+        return "https://login.microsoftonline.com/" + msTenant() + "/oauth2/v2.0/devicecode";
+    }
+
+    private static String msTokenUrl() {
+        return "https://login.microsoftonline.com/" + msTenant() + "/oauth2/v2.0/token";
+    }
+
+    private static Map<String, String> APP;
+
+    private static synchronized Map<String, String> msApp() {
+        if (APP != null) {
+            return APP;
+        }
+        Map<String, String> m = new java.util.LinkedHashMap<String, String>();
+        m.put("client_id", MS_CLIENT_ID_DEFAULT);
+        m.put("tenant", "common");
+        File f = new File(dir(), "msapp.txt");
+        if (f.isFile()) {
+            java.io.BufferedReader in = null;
+            try {
+                in = new java.io.BufferedReader(new java.io.InputStreamReader(
+                        new java.io.FileInputStream(f), Charset.forName("UTF-8")));
+                String line;
+                while ((line = in.readLine()) != null) {
+                    line = line.trim();
+                    if (line.length() == 0 || line.startsWith("#")) {
+                        continue;
+                    }
+                    int p = line.indexOf('=');
+                    if (p > 0) {
+                        String k = line.substring(0, p).trim().toLowerCase();
+                        String v = line.substring(p + 1).trim();
+                        if (v.length() > 0) {
+                            m.put(k, v);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                try {
+                    if (in != null) {
+                        in.close();
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        APP = m;
+        return APP;
+    }
+
+    /** 当前实际用的微软 client id（界面可以拿来显示 / 排查） */
+    public static String microsoftAppId() {
+        return msClientId();
+    }
+
+    /** 让 msapp.txt 的改动立刻生效（改完不用重启） */
+    public static synchronized void reloadMicrosoftApp() {
+        APP = null;
+    }
 
     private static final Pattern GH_LOGIN = Pattern.compile("\"login\"\\s*:\\s*\"([^\"]+)\"");
     private static final Pattern GH_AVATAR = Pattern.compile("\"avatar_url\"\\s*:\\s*\"([^\"]+)\"");
@@ -230,37 +304,75 @@ public final class Account {
         return avatarFile().isFile();
     }
 
-    /** 头像图片；没有就返回 null（界面用首字母兜底） */
+    /** 头像图片；没有或文件坏了就返回 null（界面用首字母兜底），坏文件顺手删掉 */
     public static BufferedImage avatar() {
         File f = avatarFile();
         if (!f.isFile()) {
             return null;
         }
         try {
-            return ImageIO.read(f);
+            byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
+            if (!complete(raw)) {
+                // 半截 JPEG（以前按大小截断留下的）解出来是花的，直接删掉
+                f.delete();
+                return null;
+            }
+            BufferedImage img = ImageIO.read(new java.io.ByteArrayInputStream(raw));
+            if (img == null) {
+                f.delete();
+            }
+            return img;
         } catch (Exception ignored) {
+            f.delete();
             return null;
         }
     }
 
-    public static void saveAvatar(byte[] png) {
-        if (png == null || png.length == 0) {
+    /** 图片数据是不是完整的：JPEG 必须以 FFD8 开头、FFD9 结尾，PNG 要能读到 IEND */
+    private static boolean complete(byte[] b) {
+        if (b == null || b.length < 8) {
+            return false;
+        }
+        if ((b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xD8) {
+            return b.length >= 4 && (b[b.length - 2] & 0xFF) == 0xFF && (b[b.length - 1] & 0xFF) == 0xD9;
+        }
+        if ((b[0] & 0xFF) == 0x89 && b[1] == 'P') {
+            String tail = new String(b, Math.max(0, b.length - 8), Math.min(8, b.length), Charset.forName("ISO-8859-1"));
+            return tail.contains("IEND");
+        }
+        return true;
+    }
+
+    /**
+     * 保存头像。来源可能是 JPEG（微软 Graph 的 /photo 就是 JPEG）也可能是 PNG，
+     * 所以先解码再统一存成真正的 PNG，避免出现「文件叫 avatar.png、内容是半截 JPEG」。
+     */
+    public static void saveAvatar(byte[] raw) {
+        if (raw == null || raw.length == 0) {
             return;
         }
         try {
+            if (!complete(raw)) {
+                return;
+            }
+            java.awt.image.BufferedImage img = ImageIO.read(new java.io.ByteArrayInputStream(raw));
+            if (img == null) {
+                return;
+            }
             File d = dir();
             if (!d.exists()) {
                 d.mkdirs();
             }
             File tmp = new File(d, "avatar.part");
-            OutputStream out = new FileOutputStream(tmp);
-            out.write(png);
-            out.close();
+            ImageIO.write(img, "png", tmp);
             File f = avatarFile();
-            if (f.exists() && !f.delete()) {
-                return;
+            if (f.exists()) {
+                f.delete();
             }
-            tmp.renameTo(f);
+            if (!tmp.renameTo(f)) {
+                java.nio.file.Files.move(tmp.toPath(), f.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (Exception ignored) {
             // 头像存不下来就显示首字母
         }
@@ -294,7 +406,7 @@ public final class Account {
         save(GITHUB, login, token.trim(), null);
         Matcher a = GH_AVATAR.matcher(body);
         if (a.find()) {
-            saveAvatar(fetchBytes(a.group(1).replace("\\/", "/"), null, null, 20000));
+            saveAvatar(fetchBytes(a.group(1).replace("\\/", "/"), null, null, 2000000));
         }
         return new Result(true, login, "登录成功");
     }
@@ -314,8 +426,8 @@ public final class Account {
     /** 设备码授权登录微软账号（阻塞，直到登录成功或超时；验证码通过 prompt 推给界面） */
     public static Result loginMicrosoft(Prompt prompt) {
         try {
-            String devBody = post(MS_DEVICE_CODE, null,
-                    "client_id=" + MS_CLIENT_ID
+            String devBody = post(msDeviceCodeUrl(), null,
+                    "client_id=" + msClientId()
                             + "&scope=" + URLEncoder.encode(MS_SCOPE, "UTF-8"));
             if (devBody == null) {
                 return new Result(false, null, "微软登录服务暂时连不上，稍后再试");
@@ -351,8 +463,8 @@ public final class Account {
             String accessToken = null;
             while (System.currentTimeMillis() < deadline) {
                 sleep(interval * 1000L);
-                String tokBody = post(MS_TOKEN, null,
-                        "client_id=" + MS_CLIENT_ID
+                String tokBody = post(msTokenUrl(), null,
+                        "client_id=" + msClientId()
                                 + "&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
                                 + "&device_code=" + URLEncoder.encode(deviceCode, "UTF-8"));
                 if (tokBody == null) {
@@ -405,7 +517,11 @@ public final class Account {
                 displayName = mailBox == null ? "微软账号" : mailBox;
             }
             save(MICROSOFT, displayName, null, mailBox);
-            byte[] photo = fetchBytes(MS_GRAPH_PHOTO, "Bearer " + accessToken, null, 20000);
+            // 先要 96×96 的小图（头像最大也就 46px，省流量也省得下载半截），没有再要原图
+            byte[] photo = fetchBytes(MS_GRAPH_PHOTO_SMALL, "Bearer " + accessToken, null, 2000000);
+            if (photo == null) {
+                photo = fetchBytes(MS_GRAPH_PHOTO, "Bearer " + accessToken, null, 2000000);
+            }
             saveAvatar(photo);
             return new Result(true, displayName, "登录成功");
         } catch (Exception e) {
@@ -499,7 +615,9 @@ public final class Account {
             while ((n = in.read(b)) > 0) {
                 total += n;
                 if (total > max) {
-                    break;
+                    // 超过上限就整张放弃：截一半的图片解不出来，宁可退回首字母
+                    in.close();
+                    return null;
                 }
                 buf.write(b, 0, n);
             }
